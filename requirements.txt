@@ -1,0 +1,8 @@
+# Проверено на Python 3.13, torch 2.11, torchaudio 2.11, numpy 2.5.
+# Для установки на колонку (deploy/station.py install) нужен только numpy.
+numpy
+scipy
+soundfile
+torch
+torchaudio
+piper-tts
