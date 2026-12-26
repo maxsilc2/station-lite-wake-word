@@ -32,6 +32,14 @@ def noise(seconds, amp, seed):
     return amp * np.random.default_rng(seed).uniform(-1, 1, int(seconds * RATE))
 
 
+def burst_in_noise(start, length, amp=0.1, noise_amp=0.002, total=3.0, seed=7):
+    """Фон-шум и тон-слово в позиции start (с), длиной length (с)."""
+    x = noise(total, noise_amp, seed)
+    i0, n = int(start * RATE), int(length * RATE)
+    x[i0:i0 + n] += tone(length, amp)
+    return x
+
+
 def write(path, audio, rate=RATE):
     path.parent.mkdir(parents=True, exist_ok=True)
     sf.write(path, audio, rate)
@@ -101,7 +109,7 @@ class PrepareTest(unittest.TestCase):
     def test_manifest_columns_and_order(self):
         with open(self.out_a / "manifest.csv", encoding="utf-8", newline="") as f:
             header = next(csv.reader(f))
-        self.assertEqual(header, ["path", "label", "group", "source", "split"])
+        self.assertEqual(header, ["path", "label", "group", "source", "split", "word_s", "word_e"])
         order = [g for g, _ in prepare.GROUPS]
         groups = [r["group"] for r in self.rows]
         self.assertEqual(groups, sorted(groups, key=order.index))
@@ -190,6 +198,42 @@ class PrepareTest(unittest.TestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    def test_word_columns_only_for_positives(self):
+        for r in self.rows:
+            if r["label"] == "neg":
+                self.assertEqual((r["word_s"], r["word_e"]), ("", ""), r["path"])
+
+    def test_synth_word_matches_file(self):
+        # синтез: тишина 0,5 с в начале файла; тон 1 с в записи от 0,5 с до 1,5 с
+        path = "sets/pos_synth/train/voice-a-0_000001.wav"
+        row = next(r for r in self.rows if r["path"] == path)
+        audio, rate = sf.read(self.out_a / path, dtype="float64")
+        self.assertEqual(rate, RATE)
+        start, end = prepare.find_word(audio, synth=True)
+        self.assertAlmostEqual(float(row["word_s"]), start, places=3)
+        self.assertAlmostEqual(float(row["word_e"]), end, places=3)
+        self.assertLess(abs(start - 0.5), 0.05)
+        self.assertLess(abs(end - 1.5), 0.05)
+
+    def test_live_word_missing_warns(self):
+        run = self.run_with("nowords", {
+            "pos_real/train/n1.wav": (noise(1.0, 0.002, seed=3), RATE),
+            "pos_real/train/n2.wav": (noise(1.0, 0.002, seed=4), RATE),
+            "pos_real/train/n3.wav": (noise(1.0, 0.002, seed=5), RATE),
+        })
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("место слова pos_real: найдено у 0, не найдено у 3", run.stdout)
+        self.assertIn("ВНИМАНИЕ: место слова не найдено у 3 из 3 pos_real", run.stdout)
+
+    def test_live_word_found_no_warning(self):
+        run = self.run_with("words", {
+            "pos_real/train/w1.wav": (burst_in_noise(1.0, 0.3), RATE),
+            "pos_real/train/w2.wav": (burst_in_noise(0.5, 0.4, seed=8), RATE),
+        })
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("место слова pos_real: найдено у 2, не найдено у 0", run.stdout)
+        self.assertNotIn("место слова не найдено", run.stdout)
+
     def test_gen_tts_stops_on_existing_wav(self):
         tmp = Path(tempfile.mkdtemp(prefix="gen-tts-"))
         try:
@@ -271,6 +315,52 @@ class PrepareTest(unittest.TestCase):
         self.assertNotEqual(run.returncode, 0)
         self.assertIn("создана не этим скриптом", run.stderr)
         self.assertTrue(foreign.is_file())
+
+
+class FindWordTest(unittest.TestCase):
+    def test_live_word_in_noise_within_0_1_s(self):
+        start, end = prepare.find_word(burst_in_noise(1.0, 0.3), synth=False)
+        self.assertLess(abs(start - 1.0), 0.1)
+        self.assertLess(abs(end - 1.3), 0.1)
+
+    def test_quiet_word_4_db_above_background_is_none(self):
+        bg_power = 0.002 ** 2 / 3  # мощность uniform(-0,002; 0,002)
+        amp = np.sqrt(2 * bg_power * (10 ** 0.4 - 1))  # тон даёт +4 дБ над фоном
+        x = noise(3.0, 0.002, seed=11)
+        x[RATE:RATE + int(0.3 * RATE)] += tone(0.3, amp)
+        self.assertIsNone(prepare.find_word(x, synth=False))
+
+    def test_two_parts_with_0_1_s_pause_merge(self):
+        x = burst_in_noise(1.0, 0.3)
+        x[int(1.4 * RATE):int(1.4 * RATE) + int(0.3 * RATE)] += tone(0.3, 0.1)
+        start, end = prepare.find_word(x, synth=False)
+        self.assertLess(abs(start - 1.0), 0.1)
+        self.assertLess(abs(end - 1.7), 0.1)
+
+    def test_two_equal_parts_with_0_5_s_pause_is_none(self):
+        x = burst_in_noise(1.0, 0.3)
+        x[int(1.8 * RATE):int(1.8 * RATE) + int(0.3 * RATE)] += tone(0.3, 0.1)
+        self.assertIsNone(prepare.find_word(x, synth=False))
+
+    def test_second_part_25_db_quieter_is_found(self):
+        x = burst_in_noise(1.0, 0.3)
+        x[int(1.8 * RATE):int(1.8 * RATE) + int(0.3 * RATE)] += tone(0.3, 0.1 * 10 ** (-25 / 20))
+        start, end = prepare.find_word(x, synth=False)
+        self.assertLess(abs(start - 1.0), 0.1)
+        self.assertLess(abs(end - 1.3), 0.1)
+
+    def test_short_burst_is_none(self):
+        self.assertIsNone(prepare.find_word(burst_in_noise(1.0, 0.15), synth=False))
+
+    def test_pure_noise_is_none(self):
+        self.assertIsNone(prepare.find_word(noise(2.0, 0.002, seed=9), synth=False))
+
+    def test_synth_span_first_to_last_loud_frame(self):
+        x = np.zeros(2 * RATE)
+        x[RATE // 2:RATE] = tone(0.5, 0.2)
+        start, end = prepare.find_word(x, synth=True)
+        self.assertLess(abs(start - 0.5), 0.03)
+        self.assertLess(abs(end - 1.0), 0.03)
 
 
 if __name__ == "__main__":

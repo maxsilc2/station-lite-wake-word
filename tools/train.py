@@ -3,16 +3,16 @@
 python tools/train.py --base work/base/acoustic_model.nnet --manifest work/manifest.csv --out work/run
     [--epochs 32] [--steps 280] [--patience 8] [--device cuda|cpu]
 
-Манифест: path (абсолютный или относительно папки манифеста), label (pos/neg), group, source, split.
+Манифест: path (абсолютный или относительно папки манифеста), label (pos/neg), group, source, split,
+word_s, word_e (место слова в клипе, секунды; пусто — не найдено; создаёт prepare.py).
 Обучается часть split=train; она делится на обучение и валидацию поровну по (label, source).
+Клипы собирает tools/clips.py: позитив и негатив одинаково, слово проверяется только в своём окне.
 """
 import argparse
 from collections import defaultdict
 import csv
-from functools import lru_cache
 from itertools import islice
 import json
-import math
 import os
 from pathlib import Path
 import random
@@ -21,13 +21,13 @@ import time
 
 os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
 import numpy as np
-from scipy.signal import resample_poly
 import soundfile as sf
 import torch
 from torch.nn import functional as F
 from torchaudio.compliance import kaldi
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from clips import Clips, load_audio, typed_row, word_marks  # noqa: E402
 from eval import events  # noqa: E402
 from nnet3_reader import read_nnet  # noqa: E402
 import tnet as tn  # noqa: E402
@@ -122,33 +122,6 @@ class Frontend:
         return feats, lengths
 
 
-@lru_cache(maxsize=2048)
-def load_audio(path):
-    wav, sr = sf.read(path, dtype="float32")
-    if sr != SR or wav.ndim != 1:
-        raise SystemExit(f"{path}: нужен моно-файл 16 кГц")
-    return wav
-
-
-def augment(wav, label, noise_paths, rng, gain_db=(-6, 6)):
-    rate = int(rng.integers(90, 111))
-    factor = math.gcd(rate, 100)
-    wav = resample_poly(wav, 100 // factor, rate // factor)
-    delay = int(rng.integers(0, SR // 2 + 1))
-    wav = np.pad(wav, (delay, SR // 2 - delay))
-    if label == "pos" or rng.random() < 0.5:
-        noise = load_audio(str(rng.choice(noise_paths[int(rng.integers(2))])))
-        if len(noise) < len(wav):
-            noise = np.tile(noise, -(-len(wav) // len(noise)))
-        start = int(rng.integers(len(noise) - len(wav) + 1))
-        noise = noise[start:start + len(wav)]
-        wav_rms = float(np.sqrt(np.mean(wav ** 2)))
-        noise_rms = float(np.sqrt(np.mean(noise ** 2)))
-        if noise_rms > 0:
-            wav += noise * (wav_rms / noise_rms) * 10 ** (-rng.uniform(0, 20) / 20)
-    return wav * 10 ** (rng.uniform(*gain_db) / 20)
-
-
 def stratify(rows, seed):
     rng = random.Random(seed)
     groups = defaultdict(list)
@@ -169,8 +142,9 @@ def stratify(rows, seed):
     return train, val
 
 
-def group_rows(train):
-    return {g: [r["path"] for r in train if r["group"] == g] for g in GROUPS}
+def model_frames(samples):
+    """Кадры признаков, как в Frontend: окно 25 мс, шаг 10 мс."""
+    return (samples - 400) // 160 + 1
 
 
 def plan_layout(groups):
@@ -189,47 +163,80 @@ def plan_layout(groups):
     return [(group, counts[group]) for group, _ in LAYOUT if counts[group]]
 
 
-def sample_batch(groups, layout, rng):
-    noise_paths = (groups["neg_speech"], groups["neg_room"] or groups["neg_speech"])
-    pairs = [(str(path), "pos" if group.startswith("pos_") else "neg")
-             for group, count in layout for path in rng.choice(groups[group], size=count)]
-    return [augment(load_audio(path), label, noise_paths, rng) for path, label in pairs]
+def sample_batch(clips, layout, rng):
+    """Батч: позитивы первыми (с местом слова), затем негативы."""
+    wavs, marks = [], []
+    for group, count in layout:
+        rows = clips.groups[group]
+        for index in rng.choice(len(rows), size=count):
+            wav, word = clips.build(rows[int(index)], rng)
+            wavs.append(wav)
+            if group.startswith("pos_"):
+                marks.append(word_marks(word, model_frames(len(wav))))
+    return wavs, marks
 
 
-def loss_for(logits, lengths):
-    positive_clip_count = len(lengths) // (1 + RATIO)
+def loss_for(logits, lengths, marks):
+    """Позитив: слово должно сработать в [a, b). Негатив: максимум по всему клипу.
+    Фон до слова [0, bg) у позитива — ещё один негатив."""
+    count = len(marks)
     delta = logits[..., 1] - logits[..., 0]
-    valid = torch.arange(delta.shape[-1], device=delta.device)[None, :] < torch.as_tensor(
-        lengths, device=delta.device)[:, None]
-    # Клип решается по его максимальной уверенности в классе слова.
-    peak = delta.masked_fill(~valid, -torch.inf).amax(dim=1)
-    loss_pos = F.softplus(-peak[:positive_clip_count]).mean()
-    loss_neg = F.softplus(peak[positive_clip_count:]).mean()
+    frame = torch.arange(delta.shape[-1], device=delta.device)[None, :]
+    first, last, before = torch.as_tensor(marks, device=delta.device).T[:, :, None]
+    lengths = torch.as_tensor(lengths, device=delta.device)[:, None]
+    positive, negative = delta[:count], delta[count:]
+    word = positive.masked_fill((frame < first) | (frame >= last), -torch.inf).amax(dim=1)
+    other = negative.masked_fill(frame >= lengths[count:], -torch.inf).amax(dim=1)
+    has = before[:, 0] > 0
+    early = positive.masked_fill(frame >= before, -torch.inf).amax(dim=1).masked_fill(~has, 0)
+    loss_pos = F.softplus(-word).mean()
+    loss_neg = (F.softplus(other).sum() + (F.softplus(early) * has).sum()) / (len(other) + has.sum())
     return (loss_pos + RATIO * loss_neg) / (1 + RATIO)
 
 
+def validation_items(val, clips):
+    """Позитивы val собираются один раз: фиксированное зерно, скорость 1, громкость 0 дБ.
+    Негативы читаются позже, при кэшировании."""
+    rng = np.random.default_rng(SEED)
+    items = []
+    for row in val:
+        row = typed_row(row)
+        if row["label"] == "pos":
+            wav, word = clips.build(row, rng, rate=100, gain_db=(0, 0))
+            items.append((row, wav, word_marks(word, model_frames(len(wav)))[0]))
+        else:
+            items.append((row, None, 0))
+    return items
+
+
 @torch.no_grad()
-def cache_validation(rows, model, frontend, start):
-    rows = sorted(rows, key=lambda r: sf.info(r["path"]).frames)
-    for index in range(0, len(rows), 48):
-        batch = rows[index:index + 48]
-        wavs = [load_audio(r["path"]) for r in batch]
+def cache_validation(items, model, frontend, start):
+    def length(item):
+        return len(item[1]) if item[1] is not None else sf.info(item[0]["path"]).frames
+
+    items = sorted(items, key=length)
+    for index in range(0, len(items), 48):
+        batch = items[index:index + 48]
+        wavs = [item[1] if item[1] is not None else load_audio(item[0]["path"]) for item in batch]
         feats, lens = frontend(wavs)
         prefix = model.apply_ops(feats, 0, start)
-        yield batch, prefix.cpu(), lens, [len(w) / SR for w in wavs]
+        yield ([item[0] for item in batch], prefix.cpu(), lens,
+               [len(w) / SR for w in wavs], [item[2] for item in batch])
 
 
 @torch.no_grad()
 def validate(model, cache, start, head, device):
     real, synth, golos, seconds = [], [], [], 0.0
-    for rows, feats, lengths, durations in cache:
+    for rows, feats, lengths, durations, firsts in cache:
         probs = model.apply_ops(feats.to(device), start, head + 1).softmax(-1)[..., 1]
         scores = F.max_pool1d(F.pad(probs[:, None], (59, 0), value=-torch.inf),
                               kernel_size=60, stride=1)[:, 0].cpu().numpy()
-        for row, score, size, duration in zip(rows, scores, lengths, durations):
+        probs = probs.cpu().numpy()
+        for row, prob, score, size, duration, first in zip(rows, probs, scores, lengths, durations, firsts):
             score = score[:size].astype(np.float64)
             if row["label"] == "pos":
-                (synth if row["group"] == "pos_synth" else real).append(float(score.max()))
+                # Срабатывание раньше слова не засчитывается.
+                (synth if row["group"] == "pos_synth" else real).append(float(prob[first:size].max()))
             if row["group"] == "neg_speech":
                 golos.append(score)
                 seconds += duration
@@ -315,12 +322,17 @@ def main():
     torch.backends.cudnn.allow_tf32 = False
     rng = np.random.default_rng(SEED)
     base_dir = args.manifest.resolve().parent
+    with args.manifest.open(encoding="utf-8", newline="") as handle:
+        fields = csv.DictReader(handle).fieldnames or []
+    if "word_s" not in fields or "word_e" not in fields:
+        raise SystemExit("Манифест от старой версии: запустите prepare.py ещё раз")
     rows = []
     for r in read_csv(args.manifest):
         if r["split"] == "train":
             rows.append(dict(r, path=str(base_dir / r["path"])))
     train, val = stratify(rows, SEED)
-    groups = group_rows(train)
+    clips = Clips(train)
+    groups = clips.groups
     layout = plan_layout(groups)
     print("Группы обучения: " + ", ".join(f"{g} {len(groups[g])}" for g in GROUPS), flush=True)
 
@@ -347,10 +359,15 @@ def main():
     config = vars(args) | {
         "seed": SEED, "gain": GAIN, "batch_positive": 8, "batch_negative": 48,
         "layout": layout,
-        "group_counts": {k: len(v) for k, v in groups.items()},
+        "clips": "tools/clips.py: слово вкладывается в фон neg_room (или в шум без neg_room), длина клипа — по "
+                 "распределению позитивов; скорость 0,9–1,1; громкость ±12 дБ; в половине клипов поверх — чужая речь "
+                 "на 0–20 дБ тише; val-позитивы — скорость 1, 0 дБ",
+        "levels_source": clips.levels_source,
+        "levels_pairs": len(clips.levels),
+        "group_counts": {k: len(groups[k]) for k in GROUPS},
         "train_rows": len(train), "val_rows": len(val), "lr": rate,
         "optim": "AdamW", "trainable_params": sum(p.numel() for p in chosen),
-        "loss_positive_pooling": "max_valid_frame", "loss_negative_pooling": "max_valid_frame",
+        "loss_positive_pooling": "max_in_word_window", "loss_negative_pooling": "max_valid_frame",
         "trainable_ops": [n for n, _ in ordered[start:head + 1]],
         "trainable_components": [
             comp.name for (_, comp), (_, op) in zip(ordered[start:head + 1], model.ops[start:head + 1])
@@ -361,14 +378,14 @@ def main():
         "microbatches_per_step": microbatches,
     }
     (args.out / "config.json").write_text(json.dumps(config, indent=2, default=str), encoding="utf-8")
-    cache = list(cache_validation(val, model, frontend, start))
+    cache = list(cache_validation(validation_items(val, clips), model, frontend, start))
     print(f"Кэш валидации готов, клипов: {len(val)}", flush=True)
     history, best, wait = [], None, 0
     for epoch in range(1, args.epochs + 1):
         now = time.monotonic()
         total = torch.zeros((), device=args.device)
         for step in range(args.steps):
-            wavs = sample_batch(groups, layout, rng)
+            wavs, marks = sample_batch(clips, layout, rng)
             positive_count = len(wavs) // (1 + RATIO)
             optimizer.zero_grad(set_to_none=True)
             step_loss = torch.zeros((), device=args.device)
@@ -376,10 +393,11 @@ def main():
                 # Каждая часть батча имеет то же соотношение классов и даёт равный вклад.
                 subset = wavs[offset:positive_count:microbatches]
                 subset += wavs[positive_count + offset::microbatches]
+                submarks = marks[offset::microbatches]
                 with torch.no_grad():
                     features, lengths = frontend(subset)
                     features = model.apply_ops(features, 0, start)
-                loss = loss_for(model.apply_ops(features, start, head + 1), lengths) / microbatches
+                loss = loss_for(model.apply_ops(features, start, head + 1), lengths, submarks) / microbatches
                 loss.backward()
                 step_loss += loss.detach()
             torch.nn.utils.clip_grad_norm_(chosen, 5.0)

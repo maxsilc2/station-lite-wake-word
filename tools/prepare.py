@@ -6,6 +6,7 @@
 - neg_speech — один общий множитель для всех файлов Golos: числитель — медиана RMS neg_hard; нет neg_hard —
   медиана RMS pos_real/train; нет и его — целевой RMS 0,0005; делится на медиану RMS neg_speech/test.
 Громкие живые записи (медиана RMS больше 0,005) дают предупреждение: похоже, запись уже усилена.
+Для позитивов в манифест дописываются word_s и word_e — место слова в секундах внутри клипа (см. find_word).
 """
 import argparse
 import csv
@@ -22,6 +23,9 @@ from scipy.signal import resample_poly
 RATE = 16000
 SEED = 1201
 FRAME = RATE // 40
+HOP = RATE // 100
+FRAME_S = FRAME / RATE
+HOP_S = HOP / RATE
 CHUNK = 3 * RATE
 LEAD_SILENCE = RATE // 2
 SYNTH_FALLBACK_RMS = 0.00134
@@ -41,6 +45,16 @@ GROUPS = (
 SYNTH_GROUPS = ("pos_synth", "neg_synth")
 SOURCE_BY_NAME = ("pos_synth", "neg_synth", "neg_speech")
 FLOAT_GROUPS = SYNTH_GROUPS + ("pos_real", "neg_hard", "neg_room")
+WORD_GAP_FRAMES = round(0.2 / HOP_S)
+WORD_MIN_S = 0.25
+WORD_MAX_S = 1.8
+WORD_BG_PERCENTILE = 15
+WORD_LIVE_PEAK_DB = 20
+WORD_LIVE_FLOOR_DB = 6
+WORD_MIN_CONTRAST_DB = 8
+WORD_SYNTH_DB = 35
+WORD_AMBIG_DB = 10
+WORD_AMBIG_MIN_S = 0.2
 
 
 def parse_args(argv=None):
@@ -171,6 +185,66 @@ def fit_synth(clip, level, target):
     return np.pad(clip * scale, LEAD_SILENCE), limited
 
 
+def frame_levels(audio):
+    """Уровень кадров 25 мс в дБ; кадр i начинается на i × 10 мс."""
+    if len(audio) < FRAME:
+        return np.zeros(0)
+    frames = np.lib.stride_tricks.sliding_window_view(np.asarray(audio, dtype=np.float64), FRAME)[::HOP]
+    return 10 * np.log10(np.mean(frames ** 2, axis=1) + 1e-12)
+
+
+def word_runs(levels, threshold):
+    """Подряд идущие кадры не тише threshold; пауза короче WORD_GAP_FRAMES кадров сливает участки."""
+    idx = np.flatnonzero(levels >= threshold)
+    if idx.size == 0:
+        return []
+    cut = np.flatnonzero(np.diff(idx) > 1)
+    starts = np.concatenate(([idx[0]], idx[cut + 1])).tolist()
+    ends = np.concatenate((idx[cut], [idx[-1]])).tolist()
+    runs = []
+    for s, e in zip(starts, ends):
+        if runs and s - runs[-1][1] - 1 <= WORD_GAP_FRAMES:
+            runs[-1] = (runs[-1][0], e)
+        else:
+            runs.append((s, e))
+    return runs
+
+
+def find_word(audio, synth):
+    """Место слова (начало, конец) в секундах внутри клипа или None.
+
+    synth=True — синтез: от первого до последнего кадра громче пика − 35 дБ.
+    Живая запись: фон — 15-й процентиль уровней кадров; порог — max(пик − 20 дБ, фон + 6 дБ);
+    берётся участок с наибольшей энергией (сумма мощности его кадров). None — участок короче 0,25 с
+    или длиннее 1,8 с, либо пик над фоном меньше чем на 8 дБ. Место неоднозначно — None: есть второй участок
+    длиной не меньше 0,2 с, чей пик тише пика выбранного меньше чем на 10 дБ (неверное место хуже пустого).
+    """
+    levels = frame_levels(audio)
+    if levels.size == 0:
+        return None
+    peak = float(levels.max())
+    if synth:
+        idx = np.flatnonzero(levels >= peak - WORD_SYNTH_DB)
+        return float(idx[0] * HOP_S), float(idx[-1] * HOP_S + FRAME_S)
+    background = float(np.percentile(levels, WORD_BG_PERCENTILE))
+    if peak - background < WORD_MIN_CONTRAST_DB:
+        return None
+    threshold = max(peak - WORD_LIVE_PEAK_DB, background + WORD_LIVE_FLOOR_DB)
+    runs = word_runs(levels, threshold)
+    energy = [float(np.sum(10 ** (levels[s:e + 1] / 10))) for s, e in runs]
+    s, e = runs[int(np.argmax(energy))]
+    start, end = float(s * HOP_S), float(e * HOP_S + FRAME_S)
+    if not WORD_MIN_S <= end - start <= WORD_MAX_S:
+        return None
+    chosen_peak = float(levels[s:e + 1].max())
+    for a, b in runs:
+        if (a, b) == (s, e) or (b - a) * HOP_S + FRAME_S < WORD_AMBIG_MIN_S:
+            continue
+        if float(levels[a:b + 1].max()) > chosen_peak - WORD_AMBIG_DB:
+            return None
+    return start, end
+
+
 def source_of(group, name):
     if group in SOURCE_BY_NAME:
         return f"{group}:{name.split('_')[0]}"
@@ -231,6 +305,7 @@ def main(argv=None):
                         clip = clip * gain
                     target_path = sets / group / split / name
                     target_path.parent.mkdir(parents=True, exist_ok=True)
+                    word = find_word(clip, synth=group == "pos_synth") if label == "pos" else None
                     if group in FLOAT_GROUPS:
                         write_float(target_path, clip)
                     else:
@@ -240,15 +315,18 @@ def main(argv=None):
                     seconds += len(clip) / RATE
                     rows.append(dict(
                         path=f"sets/{group}/{split}/{name}", label=label, group=group,
-                        source=source_of(group, name), split=split))
+                        source=source_of(group, name), split=split,
+                        word_s=f"{word[0]:.3f}" if word else "",
+                        word_e=f"{word[1]:.3f}" if word else ""))
             stats[(group, split)] = dict(n=n, seconds=seconds, skipped=skipped,
                                          limited=limited, tail=tail)
 
     with manifest.open("w", encoding="utf-8", newline="") as handle:
         writer = csv.writer(handle)
-        writer.writerow(["path", "label", "group", "source", "split"])
+        writer.writerow(["path", "label", "group", "source", "split", "word_s", "word_e"])
         for row in rows:
-            writer.writerow([row["path"], row["label"], row["group"], row["source"], row["split"]])
+            writer.writerow([row["path"], row["label"], row["group"], row["source"], row["split"],
+                             row["word_s"], row["word_e"]])
 
     print(f"{'группа':<12} {'train':>6} {'test':>6} {'часов':>8}")
     for group, _ in GROUPS:
@@ -259,6 +337,15 @@ def main(argv=None):
         if s["skipped"] or s["limited"] or s["tail"]:
             print(f"{group}/{split}: пропущено {s['skipped']} (короче 25 мс или без речи), "
                   f"ограничено по пику {s['limited']}, хвост neg_room отброшен {s['tail']:.1f} с")
+    for group, label in GROUPS:
+        if label != "pos":
+            continue
+        group_rows = [r for r in rows if r["group"] == group]
+        missing = sum(1 for r in group_rows if not r["word_s"])
+        print(f"место слова {group}: найдено у {len(group_rows) - missing}, не найдено у {missing}")
+        if group == "pos_real" and missing * 3 > len(group_rows):
+            print(f"ВНИМАНИЕ: место слова не найдено у {missing} из {len(group_rows)} pos_real (больше трети): "
+                  "проверьте, что в записи одно слово и нет громкого шума")
     print(f"Манифест: {manifest}, строк {len(rows)}")
 
     neg_test_hours = stats[("neg_speech", "test")]["seconds"] / 3600
